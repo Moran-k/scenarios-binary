@@ -1,2 +1,5 @@
-kafka-worker
-kafka-worker-*
+# Compiled binaries
+/kafka-worker
+/kafka-worker-*
+/redis-worker
+/redis-worker-*
