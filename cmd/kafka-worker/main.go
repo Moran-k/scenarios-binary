@@ -16,53 +16,64 @@ import (
 	"github.com/IBM/sarama"
 )
 
+// AppConfig holds the application configuration loaded from the config file.
+type AppConfig struct {
+	Brokers      string `json:"brokers"`
+	Stream       string `json:"stream"`
+	GroupID      string `json:"group_id"`
+	BatchSize    int    `json:"batch_size"`
+	Acks         string `json:"acks"`
+	LingerMs     int    `json:"linger_ms"`
+	PollTimeout  int    `json:"poll_timeout_ms"`
+	MaxPollBatch int    `json:"max_poll_batch"`
+}
+
+func loadConfig(path string) (*AppConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	cfg := &AppConfig{}
+	if err := json.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parsing config: %w", err)
+	}
+	return cfg, nil
+}
+
 func main() {
 	mode := flag.String("mode", "", "Operation mode: producer or consumer")
-	brokers := flag.String("brokers", "", "Kafka bootstrap servers (comma-separated)")
-	topic := flag.String("topic", "", "Kafka topic name")
-	topicFile := flag.String("topic-file", "", "Read topic name from file")
-	group := flag.String("group", "", "Consumer group ID (consumer mode only)")
-	interval := flag.Int("interval", 2, "Seconds between produce cycles (producer mode only)")
+	configPath := flag.String("config", "/etc/app/config.json", "Path to application config")
 	flag.Parse()
 
 	if *mode == "" {
 		log.Fatal("--mode is required (producer or consumer)")
 	}
-	if *brokers == "" {
-		log.Fatal("--brokers is required")
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("Failed to load config: %v", err)
 	}
 
-	resolvedTopic := resolveTopic(*topic, *topicFile)
-	if resolvedTopic == "" {
-		log.Fatal("--topic or --topic-file is required")
+	if cfg.Brokers == "" {
+		log.Fatal("config: brokers is required")
+	}
+	if cfg.Stream == "" {
+		log.Fatal("config: stream is required")
 	}
 
-	brokerList := strings.Split(*brokers, ",")
+	brokerList := strings.Split(cfg.Brokers, ",")
 
 	switch *mode {
 	case "producer":
-		runProducer(brokerList, resolvedTopic, *interval)
+		runProducer(brokerList, cfg)
 	case "consumer":
-		if *group == "" {
-			log.Fatal("--group is required for consumer mode")
+		if cfg.GroupID == "" {
+			log.Fatal("config: group_id is required for consumer mode")
 		}
-		runConsumer(brokerList, resolvedTopic, *group)
+		runConsumer(brokerList, cfg)
 	default:
 		log.Fatalf("unknown mode: %s", *mode)
 	}
-}
-
-func resolveTopic(topic, topicFile string) string {
-	if topicFile != "" {
-		data, err := os.ReadFile(topicFile)
-		if err == nil {
-			t := strings.TrimSpace(string(data))
-			if t != "" {
-				return t
-			}
-		}
-	}
-	return topic
 }
 
 type Order struct {
@@ -72,11 +83,11 @@ type Order struct {
 	Timestamp string `json:"timestamp"`
 }
 
-func runProducer(brokers []string, topic string, interval int) {
-	config := sarama.NewConfig()
-	config.Producer.Return.Successes = true
-	config.Producer.RequiredAcks = sarama.WaitForLocal
-	config.Producer.Retry.Max = 5
+func runProducer(brokers []string, cfg *AppConfig) {
+	saramaCfg := sarama.NewConfig()
+	saramaCfg.Producer.Return.Successes = true
+	saramaCfg.Producer.RequiredAcks = sarama.WaitForLocal
+	saramaCfg.Producer.Retry.Max = 5
 
 	fmt.Println("Starting order ingestion service...")
 	fmt.Printf("Kafka bootstrap: %s\n", strings.Join(brokers, ","))
@@ -85,7 +96,7 @@ func runProducer(brokers []string, topic string, interval int) {
 	var err error
 
 	for i := 0; i < 30; i++ {
-		producer, err = sarama.NewSyncProducer(brokers, config)
+		producer, err = sarama.NewSyncProducer(brokers, saramaCfg)
 		if err == nil {
 			break
 		}
@@ -100,6 +111,14 @@ func runProducer(brokers []string, topic string, interval int) {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
+	interval := 2
+	if cfg.LingerMs > 0 {
+		interval = cfg.LingerMs / 1000
+		if interval < 1 {
+			interval = 1
+		}
+	}
 
 	sequence := 0
 	for {
@@ -123,7 +142,7 @@ func runProducer(brokers []string, topic string, interval int) {
 		payload, _ := json.Marshal(order)
 
 		msg := &sarama.ProducerMessage{
-			Topic: topic,
+			Topic: cfg.Stream,
 			Value: sarama.ByteEncoder(payload),
 		}
 
@@ -138,20 +157,20 @@ func runProducer(brokers []string, topic string, interval int) {
 	}
 }
 
-func runConsumer(brokers []string, topic, group string) {
-	config := sarama.NewConfig()
-	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
-	config.Consumer.Offsets.Initial = sarama.OffsetOldest
+func runConsumer(brokers []string, cfg *AppConfig) {
+	saramaCfg := sarama.NewConfig()
+	saramaCfg.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
+	saramaCfg.Consumer.Offsets.Initial = sarama.OffsetOldest
 
 	fmt.Println("Starting order fulfillment service...")
 	fmt.Printf("Kafka bootstrap: %s\n", strings.Join(brokers, ","))
-	fmt.Printf("Consumer group: %s\n", group)
+	fmt.Printf("Consumer group: %s\n", cfg.GroupID)
 
 	var cg sarama.ConsumerGroup
 	var err error
 
 	for i := 0; i < 30; i++ {
-		cg, err = sarama.NewConsumerGroup(brokers, group, config)
+		cg, err = sarama.NewConsumerGroup(brokers, cfg.GroupID, saramaCfg)
 		if err == nil {
 			break
 		}
@@ -174,7 +193,7 @@ func runConsumer(brokers []string, topic, group string) {
 
 	go func() {
 		for {
-			if err := cg.Consume(ctx, []string{topic}, handler); err != nil {
+			if err := cg.Consume(ctx, []string{cfg.Stream}, handler); err != nil {
 				fmt.Printf("Consumer error: %v\n", err)
 				time.Sleep(5 * time.Second)
 			}
