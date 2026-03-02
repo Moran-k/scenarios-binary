@@ -3,3 +3,5 @@
 /kafka-worker-*
 /redis-worker
 /redis-worker-*
+/vault-credential-fetcher
+/vault-credential-fetcher-*
